@@ -1,0 +1,239 @@
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+import uuid
+import random
+import asyncio
+
+app = FastAPI(title="Ludo King Backend API")
+
+# -------------------- CORS --------------------
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# -------------------- Game Data Models --------------------
+class Token(BaseModel):
+    id: int
+    position: int = -1
+    state: str = "home"  # home, on_path, finished
+
+class Player(BaseModel):
+    id: str
+    name: str
+    color: str
+    tokens: list[Token]
+    finished_count: int = 0
+    is_ai: bool = False
+
+class Game(BaseModel):
+    id: str
+    players: list[Player]
+    current_player_index: int = 0
+    dice_value: int = 0
+    status: str = "waiting"
+    winner: str | None = None
+
+# -------------------- In-memory storage --------------------
+games = {}
+websocket_connections = {}
+
+# -------------------- Helper functions --------------------
+COLORS = ["red", "green", "yellow", "blue"]
+SAFE_POSITIONS = [1, 9, 14, 22, 27, 35, 40, 48]
+BOARD_SIZE = 56
+
+def create_player(name, color, is_ai=False):
+    return Player(
+        id=str(uuid.uuid4()),
+        name=name,
+        color=color,
+        tokens=[Token(id=i) for i in range(4)],
+        is_ai=is_ai,
+    )
+
+def roll_dice():
+    return random.randint(1, 6)
+
+def all_tokens_finished(player):
+    return all(t.state == "finished" for t in player.tokens)
+
+def move_token(game, player, token_id, dice_value):
+    token = player.tokens[token_id]
+
+    # If token is in home and dice != 6, can't move
+    if token.state == "home" and dice_value != 6:
+        return None
+
+    # If home and dice == 6, move out
+    if token.state == "home":
+        token.position = 0
+        token.state = "on_path"
+        return token
+
+    # Normal movement
+    new_position = token.position + dice_value
+    if new_position >= BOARD_SIZE:
+        token.state = "finished"
+        player.finished_count += 1
+        token.position = -1
+    else:
+        token.position = new_position
+
+    return token
+
+async def broadcast_update(game_id):
+    game = games[game_id]
+    data = {"game": game.model_dump()}
+    if game_id in websocket_connections:
+        for ws in websocket_connections[game_id]:
+            await ws.send_json(data)
+
+def ai_play(game):
+    player = game.players[game.current_player_index]
+    dice = roll_dice()
+    movable_tokens = [
+        t for t in player.tokens if (t.state != "finished" and (dice == 6 or t.state != "home"))
+    ]
+    if not movable_tokens:
+        return {"dice_value": dice, "moved": False}
+
+    token = random.choice(movable_tokens)
+    move_token(game, player, token.id, dice)
+    return {"dice_value": dice, "moved": True, "token_id": token.id}
+
+# -------------------- API Models --------------------
+class CreateGameRequest(BaseModel):
+    player_name: str
+    num_players: int = 4
+    ai_players: int = 3
+
+class MoveRequest(BaseModel):
+    game_id: str
+    player_id: str
+    token_id: int
+
+# -------------------- API Endpoints --------------------
+@app.post("/api/game/create")
+async def create_game(req: CreateGameRequest):
+    game_id = str(uuid.uuid4())
+    players = []
+    colors = COLORS[:req.num_players]
+    players.append(create_player(req.player_name, colors[0], is_ai=False))
+    for i in range(1, req.num_players):
+        players.append(create_player(f"AI-{i}", colors[i], is_ai=True))
+
+    game = Game(id=game_id, players=players, status="in_progress")
+    games[game_id] = game
+    return {"game_id": game_id, "player_id": players[0].id, "game": game}
+
+@app.get("/api/game/{game_id}")
+async def get_game(game_id: str):
+    game = games.get(game_id)
+    if not game:
+        raise HTTPException(404, "Game not found")
+    return game
+
+@app.get("/api/games")
+async def list_games():
+    return list(games.keys())
+
+@app.delete("/api/game/{game_id}")
+async def delete_game(game_id: str):
+    if game_id in games:
+        del games[game_id]
+        return {"status": "deleted"}
+    raise HTTPException(404, "Game not found")
+
+@app.post("/api/game/{game_id}/roll")
+async def roll_dice_endpoint(game_id: str, player_id: str):
+    game = games.get(game_id)
+    if not game:
+        raise HTTPException(404, "Game not found")
+
+    if game.winner:
+        return {"message": "Game already finished", "winner": game.winner}
+
+    current_player = game.players[game.current_player_index]
+    if current_player.id != player_id:
+        raise HTTPException(400, "Not your turn")
+
+    dice_value = roll_dice()
+    game.dice_value = dice_value
+
+    movable = [
+        t.id for t in current_player.tokens
+        if (t.state != "finished" and (dice_value == 6 or t.state != "home"))
+    ]
+
+    await broadcast_update(game_id)
+    return {"dice_value": dice_value, "valid_moves": movable, "has_valid_moves": bool(movable)}
+
+@app.post("/api/game/{game_id}/move")
+async def move_token_endpoint(req: MoveRequest):
+    game = games.get(req.game_id)
+    if not game:
+        raise HTTPException(404, "Game not found")
+
+    player = next((p for p in game.players if p.id == req.player_id), None)
+    if not player:
+        raise HTTPException(404, "Player not found")
+
+    token = move_token(game, player, req.token_id, game.dice_value)
+    if not token:
+        return {"message": "Invalid move"}
+
+    if all_tokens_finished(player):
+        game.status = "finished"
+        game.winner = player.name
+
+    # Switch turn
+    if game.dice_value != 6:
+        game.current_player_index = (game.current_player_index + 1) % len(game.players)
+
+    await broadcast_update(req.game_id)
+    return {"token_id": token.id, "new_position": token.position, "state": token.state}
+
+@app.post("/api/game/{game_id}/ai-turn")
+async def ai_turn(game_id: str):
+    game = games.get(game_id)
+    if not game:
+        raise HTTPException(404, "Game not found")
+
+    player = game.players[game.current_player_index]
+    if not player.is_ai:
+        raise HTTPException(400, "Current player is not AI")
+
+    result = ai_play(game)
+
+    if all_tokens_finished(player):
+        game.status = "finished"
+        game.winner = player.name
+
+    if game.dice_value != 6:
+        game.current_player_index = (game.current_player_index + 1) % len(game.players)
+
+    await broadcast_update(game_id)
+    return result
+
+# -------------------- WebSocket --------------------
+@app.websocket("/ws/{game_id}")
+async def websocket_endpoint(ws: WebSocket, game_id: str):
+    await ws.accept()
+    if game_id not in websocket_connections:
+        websocket_connections[game_id] = []
+    websocket_connections[game_id].append(ws)
+
+    try:
+        while True:
+            await ws.receive_text()  # keep alive
+    except WebSocketDisconnect:
+        websocket_connections[game_id].remove(ws)
+
+# -------------------- Run --------------------
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("ludo_backend:app", host="0.0.0.0", port=8000, reload=True)
